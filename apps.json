@@ -1,0 +1,71 @@
+{
+  "expected_pay_to": "0x0d25A44f74868eCE53B305C97139CF4B62963410",
+  "timeout_seconds": 20,
+  "retry_delay_seconds": 30,
+  "apps": [
+    {
+      "id": "landing",
+      "health": [
+        { "url": "https://kwizzlesurp.com/", "method": "GET" }
+      ]
+    },
+    {
+      "id": "x402-mcp",
+      "health": [
+        {
+          "url": "https://x402-mcp.onrender.com/health",
+          "method": "GET",
+          "require_json": {
+            "status": "ok",
+            "pay_to_configured": true
+          }
+        }
+      ],
+      "paid": [
+        {
+          "url": "https://x402-mcp.onrender.com/us/sd/property-check",
+          "method": "GET"
+        }
+      ]
+    },
+    {
+      "id": "alpha-sentinel",
+      "health": [
+        { "url": "https://alpha-sentinel-mcp.vercel.app", "method": "GET" }
+      ],
+      "paid": [
+        {
+          "url": "https://alpha-sentinel-mcp.vercel.app/tools/fetch_price",
+          "method": "POST",
+          "body": { "symbol": "btc" }
+        }
+      ]
+    },
+    {
+      "id": "creditor",
+      "health": [
+        { "url": "https://x402-crediting-swarm.vercel.app", "method": "GET" }
+      ],
+      "paid": [
+        {
+          "url": "https://x402-crediting-swarm.vercel.app/api/swarm",
+          "method": "POST",
+          "body": {}
+        }
+      ]
+    },
+    {
+      "id": "oracle",
+      "health": [
+        { "url": "https://x402orcle.vercel.app", "method": "GET" }
+      ],
+      "paid": [
+        {
+          "url": "https://x402orcle.vercel.app/api/consult/oracle_ask",
+          "method": "POST",
+          "body": { "question": "ping" }
+        }
+      ]
+    }
+  ]
+}
