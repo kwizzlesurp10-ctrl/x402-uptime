@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import html
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -275,53 +279,246 @@ def dry_run() -> bool:
     return os.environ.get("X402_UPTIME_DRY_RUN", "").strip() in {"1", "true", "yes", "TRUE"}
 
 
-def gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+def parse_github_repo(value: str) -> str:
+    text = value.strip()
+    if not text:
+        raise RuntimeError("Empty GitHub repository reference")
+    path = ""
+    if "://" in text:
+        parsed = urllib.parse.urlparse(text)
+        path = parsed.path.strip("/")
+    elif ":" in text and "@" in text.split(":", 1)[0]:
+        path = text.split(":", 1)[1].strip("/")
+    else:
+        path = text.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    path = path.strip("/")
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2:
+        raise RuntimeError(f"Could not resolve owner/repo from {value!r}")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def resolve_repo() -> str:
+    env_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if env_repo:
+        return parse_github_repo(env_repo)
     proc = subprocess.run(
-        ["gh", *args],
+        ["git", "config", "--get", "remote.origin.url"],
+        cwd=ROOT,
         capture_output=True,
         text=True,
+        timeout=10,
     )
-    if check and proc.returncode != 0:
-        # Never print environment or tokens; stderr from gh is usually safe.
+    if proc.returncode == 0 and proc.stdout.strip():
+        return parse_github_repo(proc.stdout.strip())
+    err = (proc.stderr or "").strip()
+    detail = f": {err}" if err else ""
+    raise RuntimeError(f"Could not determine GitHub repository from GITHUB_REPOSITORY or git remote{detail}")
+
+
+def summarize_gh_error(err: str, limit: int = 400) -> str:
+    text = err.strip()
+    if not text:
+        return "unknown error"
+    lower = text.lower()
+    html_idx = -1
+    for marker in ("<!doctype", "<html"):
+        pos = lower.find(marker)
+        if pos != -1 and (html_idx == -1 or pos < html_idx):
+            html_idx = pos
+    if html_idx != -1:
+        prefix = text[:html_idx].strip()
+        prefix = re.sub(r'(?i)\bbody:\s*["\']?$', "", prefix).strip()
+        title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", text[html_idx:])
+        title = ""
+        if title_match:
+            title = re.sub(r"\s+", " ", html.unescape(title_match.group(1))).strip()
+        note = f"[HTML body omitted ({len(text)} chars)"
+        if title:
+            note += f"; title: {title}"
+        note += "]"
+        combined = f"{prefix} {note}".strip() if prefix else note
+        if len(combined) > limit:
+            return combined[: limit - 3] + "..."
+        return combined
+    collapsed = re.sub(r"\s+", " ", text)
+    if len(collapsed) > limit:
+        return collapsed[:limit] + f"... (truncated, {len(text)} chars total)"
+    return collapsed
+
+
+def is_transient_gh_error(err: str) -> bool:
+    text = err.strip()
+    if not text:
+        return False
+    lower = text.lower()
+    status_prefix = re.split(r"(?i)(?:\bbody:\s*|<!doctype|<html)", text, maxsplit=1)[0]
+    prefix_lower = status_prefix.lower()
+
+    if "rate limit" in lower or "too many requests" in lower or re.search(r"\b429\b", prefix_lower):
+        return True
+    if re.search(r"\b(?:400|401|403|404|422)\b", prefix_lower):
+        return False
+    if re.search(r"\b(?:500|502|503|504)\b", prefix_lower):
+        return True
+
+    transient_phrases = (
+        "gateway timeout",
+        "bad gateway",
+        "service unavailable",
+        "unicorn!",
+        "connection reset",
+        "timed out",
+        "tls handshake",
+        "temporary failure",
+        "i/o timeout",
+        "context deadline exceeded",
+    )
+    if any(phrase in lower for phrase in transient_phrases):
+        return True
+    if re.search(r"\beof\b", lower):
+        return True
+    return False
+
+
+def is_not_found_error(err: str) -> bool:
+    lower = err.lower()
+    return bool(re.search(r"\b404\b", lower) or "not found" in lower)
+
+
+def gh(
+    args: list[str],
+    check: bool = True,
+    timeout: int = 30,
+    max_attempts: int = 4,
+) -> subprocess.CompletedProcess[str]:
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = subprocess.run(
+                ["gh", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            err = f"timed out after {timeout}s"
+            if attempt < attempts:
+                delay = (2 ** attempt) + random.uniform(0.0, 0.5)
+                print(
+                    f"gh timed out (attempt {attempt}/{attempts}), retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                continue
+            if check:
+                raise RuntimeError(f"gh {' '.join(args)} failed (timeout): {err}") from exc
+            out = exc.stdout if isinstance(exc.stdout, str) else ""
+            return subprocess.CompletedProcess(["gh", *args], returncode=124, stdout=out, stderr=err)
+
+        if proc.returncode == 0:
+            return proc
+
         err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {err}")
-    return proc
+        if attempt < attempts and is_transient_gh_error(err):
+            delay = (2 ** attempt) + random.uniform(0.0, 0.5)
+            print(
+                f"gh transient failure (attempt {attempt}/{attempts}), retrying in {delay:.1f}s: "
+                f"{summarize_gh_error(err)}",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+            continue
+
+        if check:
+            # Never print environment or tokens; stderr from gh is usually safe.
+            raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {summarize_gh_error(err)}")
+        return proc
+
+    raise AssertionError("unreachable")
+
+
+def decode_paginated_json_array(raw: str) -> list[Any]:
+    text = raw.strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    items: list[Any] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, next_idx = decoder.raw_decode(text, idx)
+        if isinstance(obj, list):
+            items.extend(obj)
+        else:
+            items.append(obj)
+        idx = next_idx
+    return items
 
 
 def ensure_label() -> None:
-    proc = gh(["label", "list", "--json", "name"], check=True)
-    names = {item["name"] for item in json.loads(proc.stdout or "[]")}
-    if LABEL in names:
+    repo = resolve_repo()
+    quoted_label = urllib.parse.quote(LABEL, safe="")
+    endpoint = f"/repos/{repo}/labels/{quoted_label}"
+    proc = gh(["api", endpoint], check=False)
+    if proc.returncode == 0:
         return
-    gh(
-        [
-            "label",
-            "create",
-            LABEL,
-            "--color",
-            "B60205",
-            "--description",
-            "An x402 app failed a health or unpaid payment check",
-        ]
-    )
+    err = (proc.stderr or proc.stdout or "").strip()
+    if is_not_found_error(err):
+        gh(
+            [
+                "api",
+                "--method",
+                "POST",
+                f"/repos/{repo}/labels",
+                "-f",
+                f"name={LABEL}",
+                "-f",
+                "color=B60205",
+                "-f",
+                "description=An x402 app failed a health or unpaid payment check",
+            ]
+        )
+        return
+    raise RuntimeError(f"gh api {endpoint} failed ({proc.returncode}): {summarize_gh_error(err)}")
 
 
 def list_open_outage_issues() -> list[dict[str, Any]]:
+    repo = resolve_repo()
+    quoted_label = urllib.parse.quote(LABEL, safe="")
     proc = gh(
         [
-            "issue",
-            "list",
-            "--label",
-            LABEL,
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "number,title,createdAt,updatedAt,assignees,comments",
+            "api",
+            f"/repos/{repo}/issues?labels={quoted_label}&state=open&per_page=100",
+            "--paginate",
         ]
     )
-    return json.loads(proc.stdout or "[]")
+    items = decode_paginated_json_array(proc.stdout or "")
+    issues: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or "pull_request" in item:
+            continue
+        issues.append(
+            {
+                "number": item["number"],
+                "title": item["title"],
+                "createdAt": item.get("created_at"),
+                "updatedAt": item.get("updated_at"),
+                "assignees": [
+                    {"login": a["login"]}
+                    for a in (item.get("assignees") or [])
+                    if isinstance(a, dict) and a.get("login")
+                ],
+                "comments_count": int(item.get("comments") or 0),
+            }
+        )
+    return issues
 
 
 def parse_github_time(value: str | None) -> datetime | None:
@@ -335,15 +532,21 @@ def parse_github_time(value: str | None) -> datetime | None:
 
 
 def last_issue_activity(issue: dict[str, Any]) -> datetime | None:
-    times = [parse_github_time(issue.get("createdAt")), parse_github_time(issue.get("updatedAt"))]
-    # `gh issue list --json comments` is a count, not comment objects.
-    number = issue["number"]
-    proc = gh(["issue", "view", str(number), "--json", "comments,createdAt"], check=False)
-    if proc.returncode == 0:
-        data = json.loads(proc.stdout or "{}")
-        times.append(parse_github_time(data.get("createdAt")))
-        for comment in data.get("comments") or []:
-            times.append(parse_github_time(comment.get("createdAt")))
+    times = [
+        parse_github_time(issue.get("createdAt") or issue.get("created_at")),
+        parse_github_time(issue.get("updatedAt") or issue.get("updated_at")),
+    ]
+    if issue.get("comments_count") != 0:
+        repo = resolve_repo()
+        number = issue["number"]
+        proc = gh(
+            ["api", f"/repos/{repo}/issues/{number}/comments?per_page=100", "--paginate"],
+            check=False,
+        )
+        if proc.returncode == 0:
+            for comment in decode_paginated_json_array(proc.stdout or ""):
+                if isinstance(comment, dict):
+                    times.append(parse_github_time(comment.get("created_at") or comment.get("createdAt")))
     valid = [t for t in times if t is not None]
     return max(valid) if valid else None
 
@@ -381,15 +584,18 @@ def alert(apps: list[dict[str, Any]], do_dry_run: bool) -> None:
                 print(issue_body(app))
         return
 
-    ensure_label()
     open_issues = list_open_outage_issues()
     by_title = {item["title"]: item for item in open_issues}
+    label_ensured = False
 
     for app in apps:
         title = issue_title(app["id"])
         existing = by_title.get(title)
         if not app["ok"]:
             if existing is None:
+                if not label_ensured:
+                    ensure_label()
+                    label_ensured = True
                 print(f"Opening issue {title!r}")
                 gh(
                     [
