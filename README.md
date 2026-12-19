@@ -13,7 +13,7 @@ Every run confirms:
   - https://x402-mcp.onrender.com/health (JSON `status` is `ok` and `pay_to_configured` is `true`)
   - https://alpha-sentinel-mcp.vercel.app
   - https://x402-crediting-swarm.vercel.app
-  - https://x402orcle.vercel.app
+  - https://oracle.kwizzlesurp.com
 - These paid routes reject unpaid calls with HTTP 402, and the 402 payload (`PAYMENT-REQUIRED` header, base64 JSON, or JSON body) names payTo `0x0d25A44f74868eCE53B305C97139CF4B62963410` (compared case-insensitively):
   - x402-mcp `GET /us/sd/property-check`
   - alpha-sentinel `POST /tools/fetch_price`

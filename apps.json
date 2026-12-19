@@ -57,11 +57,11 @@
     {
       "id": "oracle",
       "health": [
-        { "url": "https://x402orcle.vercel.app", "method": "GET" }
+        { "url": "https://oracle.kwizzlesurp.com", "method": "GET" }
       ],
       "paid": [
         {
-          "url": "https://x402orcle.vercel.app/api/consult/oracle_ask",
+          "url": "https://oracle.kwizzlesurp.com/api/consult/oracle_ask",
           "method": "POST",
           "body": { "question": "ping" }
         }
